@@ -1,0 +1,367 @@
+// ============================================================
+// Safe Hands Plumbing Services - Database Schema (PostgreSQL)
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+  PLUMBER
+  OPERATOR
+  SUPER_ADMIN
+}
+
+enum BookingStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+  ASSIGNED
+  EN_ROUTE
+  ARRIVED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum PlumberAvailability {
+  AVAILABLE
+  BUSY
+  OFF_DUTY
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+  REFUNDED
+}
+
+enum PaymentMethod {
+  CASH
+  ONLINE
+}
+
+enum TransactionType {
+  BOOKING_PAYMENT
+  MATERIAL_COST
+  PLUMBER_PAYOUT
+  OPERATIONAL_EXPENSE
+  REFUND
+}
+
+enum ChangeOrderStatus {
+  PENDING_APPROVAL
+  APPROVED
+  DECLINED
+}
+
+enum NotificationType {
+  BOOKING_CONFIRMATION
+  BOOKING_APPROVED
+  BOOKING_REJECTED
+  PLUMBER_ASSIGNED
+  STATUS_UPDATE
+  PAYMENT_CONFIRMATION
+  REVIEW_REQUEST
+  CHANGE_ORDER
+  LOW_STOCK
+  GENERAL
+}
+
+model User {
+  id            String   @id @default(uuid())
+  email         String   @unique
+  phone         String?  @unique
+  passwordHash  String
+  fullName      String
+  role          Role
+  isActive      Boolean  @default(true)
+  twoFactorEnabled Boolean @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  plumberProfile     PlumberProfile?
+  bookingsAsCustomer Booking[]        @relation("CustomerBookings")
+  bookingsAsOperator Booking[]        @relation("OperatorBookings")
+  reviewsGiven       Review[]         @relation("ReviewsByCustomer")
+  notifications      Notification[]
+  auditLogs          AuditLog[]
+  callTextLogs       CallTextLog[]
+  savedAddresses     SavedAddress[]
+
+  @@map("users")
+}
+
+model SavedAddress {
+  id          String   @id @default(uuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label       String   @default("Home") // e.g. "Home", "Office"
+  address     String   // human-readable, from reverse geocoding (editable)
+  latitude    Float
+  longitude   Float
+  isDefault   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+
+  @@map("saved_addresses")
+}
+
+model PlumberProfile {
+  id               String              @id @default(uuid())
+  userId           String              @unique
+  user             User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  photoUrl         String?
+  bio              String?
+  specialties       String[]
+  certifications   Certification[]
+  availability     PlumberAvailability @default(OFF_DUTY)
+  avgArrivalMins   Float?
+  avgJobDurationMins Float?
+  completionRate   Float?              @default(0)
+  totalJobsDone    Int                 @default(0)
+  ratingAverage    Float?              @default(0)
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  bookings         Booking[]
+  reviews          Review[]
+  jobMaterialsUsed JobMaterialUsed[]
+
+  @@map("plumber_profiles")
+}
+
+model Certification {
+  id               String         @id @default(uuid())
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id], onDelete: Cascade)
+  title            String
+  fileUrl          String
+  issuedBy         String?
+  issuedDate       DateTime?
+
+  @@map("certifications")
+}
+
+model ServiceCategory {
+  id          String    @id @default(uuid())
+  name        String    @unique
+  description String?
+  basePriceMin Decimal  @db.Decimal(10, 2)
+  basePriceMax Decimal  @db.Decimal(10, 2)
+  isActive    Boolean   @default(true)
+  bookings    Booking[]
+
+  @@map("service_categories")
+}
+
+model Booking {
+  id                String        @id @default(uuid())
+  customerId        String
+  customer          User          @relation("CustomerBookings", fields: [customerId], references: [id])
+  operatorId        String?
+  operator          User?         @relation("OperatorBookings", fields: [operatorId], references: [id])
+  plumberProfileId  String?
+  plumberProfile    PlumberProfile? @relation(fields: [plumberProfileId], references: [id])
+  serviceCategoryId String
+  serviceCategory   ServiceCategory @relation(fields: [serviceCategoryId], references: [id])
+
+  status            BookingStatus @default(PENDING_REVIEW)
+  isEmergency       Boolean       @default(false)
+  rejectionReason   String?
+
+  scheduledDate     DateTime
+  scheduledTimeWindow String
+  serviceAddress    String
+  latitude          Float?
+  longitude         Float?
+
+  assessmentForm    AssessmentForm?
+  costEstimate      CostEstimate?
+  changeOrders      ChangeOrder[]
+  jobMaterialsUsed  JobMaterialUsed[]
+  transactions      Transaction[]
+  review            Review?
+  callTextLogs      CallTextLog[]
+
+  notifiedAt        DateTime?
+  enRouteAt         DateTime?
+  arrivedAt         DateTime?
+  startedAt         DateTime?
+  completedAt       DateTime?
+
+  // Payment tracking (deposit collected upfront at booking; balance settled at job completion)
+  depositAmount     Decimal?      @db.Decimal(10, 2)
+  depositPaid       Boolean       @default(false)
+  depositPaidAt     DateTime?
+  balanceAmount     Decimal?      @db.Decimal(10, 2)
+  balancePaid       Boolean       @default(false)
+  balancePaidAt     DateTime?
+
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  @@map("bookings")
+}
+
+model AssessmentForm {
+  id              String   @id @default(uuid())
+  bookingId       String   @unique
+  booking         Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  issueType       String
+  issueLocation   String
+  severity        String
+  propertyType    String
+  needsMasonry    Boolean  @default(false)
+  needsPipeReplacement Boolean @default(false)
+  needsFittingReplacement Boolean @default(false)
+  description     String?
+  photoUrls       String[]
+  videoUrls       String[]
+  createdAt       DateTime @default(now())
+
+  @@map("assessment_forms")
+}
+
+model CostEstimate {
+  id           String   @id @default(uuid())
+  bookingId    String   @unique
+  booking      Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  laborEstimate Decimal @db.Decimal(10, 2)
+  materialsEstimate Decimal @db.Decimal(10, 2)
+  estimateMin  Decimal  @db.Decimal(10, 2)
+  estimateMax  Decimal  @db.Decimal(10, 2)
+  customerApproved Boolean @default(false)
+  breakdown    Json?
+  createdAt    DateTime @default(now())
+
+  @@map("cost_estimates")
+}
+
+model ChangeOrder {
+  id          String            @id @default(uuid())
+  bookingId   String
+  booking     Booking           @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  reason      String
+  additionalCost Decimal        @db.Decimal(10, 2)
+  status      ChangeOrderStatus @default(PENDING_APPROVAL)
+  createdAt   DateTime          @default(now())
+  resolvedAt  DateTime?
+
+  @@map("change_orders")
+}
+
+model InventoryItem {
+  id           String   @id @default(uuid())
+  name         String
+  category     String
+  unit         String
+  price        Decimal  @db.Decimal(10, 2)
+  stockQty     Int      @default(0)
+  lowStockThreshold Int @default(5)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  jobMaterialsUsed JobMaterialUsed[]
+
+  @@map("inventory_items")
+}
+
+model JobMaterialUsed {
+  id               String         @id @default(uuid())
+  bookingId        String
+  booking          Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  inventoryItemId  String
+  inventoryItem    InventoryItem  @relation(fields: [inventoryItemId], references: [id])
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id])
+  quantity         Int
+  priceAtUse       Decimal        @db.Decimal(10, 2)
+  createdAt        DateTime       @default(now())
+
+  @@map("job_materials_used")
+}
+
+model Transaction {
+  id            String          @id @default(uuid())
+  bookingId     String?
+  booking       Booking?        @relation(fields: [bookingId], references: [id])
+  type          TransactionType
+  amount        Decimal         @db.Decimal(10, 2)
+  method        PaymentMethod?
+  paymentStatus PaymentStatus   @default(UNPAID)
+  description   String?
+
+  // Payment gateway tracking (populated once a real payment provider is used)
+  provider        String?  // e.g. "paymongo"
+  providerRefType String?  // "DEPOSIT" | "BALANCE" | null (cash/manual entries)
+  providerRef     String?  @unique // PayMongo checkout session id
+  paymentIntentId String?  // PayMongo payment intent id (set once paid)
+  receiptUrl      String?
+  paidAt          DateTime?
+  metadata        Json?
+
+  createdAt   DateTime        @default(now())
+
+  @@map("transactions")
+}
+
+model Review {
+  id               String         @id @default(uuid())
+  bookingId        String         @unique
+  booking          Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  customerId       String
+  customer         User           @relation("ReviewsByCustomer", fields: [customerId], references: [id])
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id])
+  rating           Int
+  comment          String?
+  createdAt        DateTime       @default(now())
+
+  @@map("reviews")
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  @@map("notifications")
+}
+
+model CallTextLog {
+  id         String   @id @default(uuid())
+  bookingId  String
+  booking    Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  operatorId String
+  operator   User     @relation(fields: [operatorId], references: [id])
+  channel    String // CALL or TEXT
+  notes      String
+  createdAt  DateTime @default(now())
+
+  @@map("call_text_logs")
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  action    String
+  details   Json?
+  createdAt DateTime @default(now())
+
+  @@map("audit_logs")
+}

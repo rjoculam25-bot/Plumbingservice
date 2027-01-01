@@ -1,0 +1,15 @@
+User-agent: *
+Allow: /
+
+# Don't let crawlers waste budget on logged-in app areas
+Disallow: /customer
+Disallow: /operator
+Disallow: /plumber
+Disallow: /admin
+Disallow: /super-admin
+
+Sitemap: https://safehandsplumbing.com/sitemap.xml
+
+# Note: this must match your canonical hostname exactly. If you serve the site
+# at www., change both this line and SITE_ORIGIN in scripts-sitemap.mjs, and
+# 301-redirect the other variant so you aren't splitting ranking signals.

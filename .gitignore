@@ -1,0 +1,21 @@
+node_modules/
+dist/
+build/
+*.log
+.DS_Store
+
+# Secrets. A `.env` containing real JWT secrets was committed once already, so
+# these are deliberately explicit rather than relying on one bare pattern.
+# `.env.example` is the only env file that belongs in git.
+.env
+.env.*
+!.env.example
+frontend/.env
+frontend/.env.*
+!frontend/.env.example
+
+# User-uploaded content (assessment photos/videos, certifications) — these are
+# customer data (RA 10173) and shouldn't land in git history. The folder itself
+# is kept via uploads/.gitkeep so multer has somewhere to write on a fresh clone.
+uploads/*
+!uploads/.gitkeep

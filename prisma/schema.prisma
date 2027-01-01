@@ -1,0 +1,798 @@
+// ============================================================
+// Safe Hands Plumbing Services - Database Schema (PostgreSQL)
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+  PLUMBER
+  OPERATOR
+  SUPER_ADMIN
+  CASHIER
+  STOCK_CLERK
+}
+
+enum BookingStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+  ASSIGNED
+  EN_ROUTE
+  ARRIVED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum PlumberAvailability {
+  AVAILABLE
+  BUSY
+  OFF_DUTY
+}
+
+enum RecurrenceInterval {
+  NONE
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+  REFUNDED
+}
+
+enum PaymentMethod {
+  CASH
+  ONLINE
+  GCASH
+  MAYA
+  BANK_TRANSFER
+}
+
+enum TransactionType {
+  BOOKING_PAYMENT
+  MATERIAL_COST
+  PLUMBER_PAYOUT
+  OPERATIONAL_EXPENSE
+  REFUND
+}
+
+enum ChangeOrderStatus {
+  PENDING_APPROVAL
+  APPROVED
+  DECLINED
+}
+
+enum PaymentSubmissionStatus {
+  PENDING
+  VERIFIED
+  REJECTED
+}
+
+enum EarningStatus {
+  PENDING_VERIFICATION
+  AVAILABLE
+  ON_HOLD
+  PAID
+}
+
+enum PayoutStatus {
+  PENDING
+  PAID
+}
+
+enum NotificationType {
+  BOOKING_CONFIRMATION
+  BOOKING_APPROVED
+  BOOKING_REJECTED
+  PLUMBER_ASSIGNED
+  STATUS_UPDATE
+  PAYMENT_CONFIRMATION
+  REVIEW_REQUEST
+  CHANGE_ORDER
+  LOW_STOCK
+  GENERAL
+  DISPUTE_UPDATE
+  INSTALLMENT_DUE
+  REFUND_ISSUED
+  ACCOUNT_SECURITY
+}
+
+// Which delivery channel a notification template belongs to. Marketing messages are
+// opt-in only (PH Data Privacy Act / NPC guidance); transactional ones always send.
+enum NotificationCategory {
+  TRANSACTIONAL
+  MARKETING
+}
+
+enum VerificationTokenType {
+  EMAIL_VERIFICATION
+  PASSWORD_RESET
+}
+
+enum DisputeCategory {
+  WORKMANSHIP
+  BILLING
+  PLUMBER_CONDUCT
+  DAMAGE_TO_PROPERTY
+  NO_SHOW
+  OTHER
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  AWAITING_CUSTOMER
+  RESOLVED
+  REJECTED
+  WITHDRAWN
+}
+
+enum DisputeResolutionType {
+  NONE
+  FULL_REFUND
+  PARTIAL_REFUND
+  REDO_JOB
+  GOODWILL_CREDIT
+  NO_FAULT_FOUND
+}
+
+enum InstallmentPlanStatus {
+  PENDING_ACTIVATION
+  ACTIVE
+  COMPLETED
+  DEFAULTED
+  CANCELLED
+}
+
+enum InstallmentStatus {
+  SCHEDULED
+  DUE
+  PAID
+  OVERDUE
+  WAIVED
+}
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  phone        String?  @unique
+  passwordHash String
+  fullName     String
+  role         Role
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  // --- Email verification ---
+  // Unverified customers can browse and get an estimate but cannot pay a deposit,
+  // which keeps throwaway signups out of the operator queue.
+  emailVerified   Boolean   @default(false)
+  emailVerifiedAt DateTime?
+
+  // --- Login throttling ---
+  // Counter resets on any successful login. lockedUntil is checked before the
+  // password comparison so a locked account can't be probed further.
+  failedLoginAttempts Int       @default(0)
+  lastFailedLoginAt   DateTime?
+  lockedUntil         DateTime?
+
+  // --- Two-factor authentication (TOTP) ---
+  // twoFactorSecret is only populated once the user has confirmed a code from their
+  // authenticator app; twoFactorPendingSecret holds the not-yet-confirmed one.
+  twoFactorEnabled       Boolean   @default(false)
+  twoFactorSecret        String?
+  twoFactorPendingSecret String?
+  twoFactorEnabledAt     DateTime?
+  twoFactorRecoveryCodes String[] // bcrypt hashes; each single-use
+
+  // --- Notification preferences ---
+  // Transactional messages (booking confirmations, receipts, plumber en route) always
+  // send. Only the marketing flags are user-toggleable to opt out.
+  notifyByEmail        Boolean @default(true)
+  notifyBySms          Boolean @default(true)
+  marketingEmailsOptIn Boolean @default(false)
+  marketingSmsOptIn    Boolean @default(false)
+
+  plumberProfile     PlumberProfile?
+  bookingsAsCustomer Booking[]           @relation("CustomerBookings")
+  bookingsAsOperator Booking[]           @relation("OperatorBookings")
+  reviewsGiven       Review[]            @relation("ReviewsByCustomer")
+  notifications      Notification[]
+  auditLogs          AuditLog[]
+  callTextLogs       CallTextLog[]
+  savedAddresses     SavedAddress[]
+  refreshTokens      RefreshToken[]
+  verificationTokens VerificationToken[]
+  disputesRaised     Dispute[]           @relation("DisputesRaised")
+  disputesAssigned   Dispute[]           @relation("DisputesAssigned")
+  disputeMessages    DisputeMessage[]
+
+  @@map("users")
+}
+
+// Server-side record of every issued refresh token, so sessions can actually be
+// revoked (real logout) and so a stolen-and-reused token can be detected.
+// We store a SHA-256 hash of the token, never the token itself.
+model RefreshToken {
+  id                String    @id @default(uuid())
+  userId            String
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash         String    @unique
+  expiresAt         DateTime
+  revokedAt         DateTime?
+  // Set when this token was rotated out by a refresh. If a token that has already been
+  // replaced is presented again, that's replay — we revoke the whole family.
+  replacedByTokenId String?
+  revokedReason     String?
+  userAgent         String?
+  ipAddress         String?
+  createdAt         DateTime  @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+// Single-use, short-lived tokens for email verification and password reset.
+// Same storage rule as refresh tokens: only the hash is persisted.
+model VerificationToken {
+  id        String                @id @default(uuid())
+  userId    String
+  user      User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      VerificationTokenType
+  tokenHash String                @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime              @default(now())
+
+  @@index([userId, type])
+  @@map("verification_tokens")
+}
+
+model SavedAddress {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  label     String   @default("Home") // e.g. "Home", "Office"
+  address   String // human-readable, from reverse geocoding (editable)
+  latitude  Float
+  longitude Float
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@map("saved_addresses")
+}
+
+model PlumberProfile {
+  id                 String              @id @default(uuid())
+  userId             String              @unique
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  photoUrl           String?
+  bio                String?
+  specialties        String[]
+  certifications     Certification[]
+  availability       PlumberAvailability @default(OFF_DUTY)
+  // Last known GPS position, pinged by the plumber's app. Used to suggest the
+  // nearest available plumber for a new booking. Null until they've shared it once.
+  currentLatitude    Float?
+  currentLongitude   Float?
+  locationUpdatedAt  DateTime?
+  avgArrivalMins     Float?
+  avgJobDurationMins Float?
+  completionRate     Float?              @default(0)
+  totalJobsDone      Int                 @default(0)
+  ratingAverage      Float?              @default(0)
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  bookings         Booking[]
+  reviews          Review[]
+  jobMaterialsUsed JobMaterialUsed[]
+  earnings         PlumberEarning[]
+  payoutBatches    PayoutBatch[]
+
+  @@map("plumber_profiles")
+}
+
+model Certification {
+  id               String         @id @default(uuid())
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id], onDelete: Cascade)
+  title            String
+  fileUrl          String
+  issuedBy         String?
+  issuedDate       DateTime?
+
+  @@map("certifications")
+}
+
+model ServiceCategory {
+  id           String    @id @default(uuid())
+  name         String    @unique
+  description  String?
+  basePriceMin Decimal   @db.Decimal(10, 2)
+  basePriceMax Decimal   @db.Decimal(10, 2)
+  isActive     Boolean   @default(true)
+  bookings     Booking[]
+
+  @@map("service_categories")
+}
+
+model Booking {
+  id                String          @id @default(uuid())
+  customerId        String
+  customer          User            @relation("CustomerBookings", fields: [customerId], references: [id])
+  operatorId        String?
+  operator          User?           @relation("OperatorBookings", fields: [operatorId], references: [id])
+  plumberProfileId  String?
+  plumberProfile    PlumberProfile? @relation(fields: [plumberProfileId], references: [id])
+  serviceCategoryId String
+  serviceCategory   ServiceCategory @relation(fields: [serviceCategoryId], references: [id])
+
+  status          BookingStatus @default(PENDING_REVIEW)
+  isEmergency     Boolean       @default(false)
+  rejectionReason String?
+
+  // Cancellation
+  cancelledAt        DateTime?
+  cancelledByUserId  String?
+  cancellationReason String?
+  isLateCancellation Boolean   @default(false)
+
+  // Recurring maintenance plans (e.g. quarterly drain cleaning). When a recurring
+  // booking is COMPLETED, the system auto-creates the next one in the chain.
+  recurrenceInterval RecurrenceInterval @default(NONE)
+  recurrenceParentId String?
+  recurrenceParent   Booking?           @relation("RecurrenceChain", fields: [recurrenceParentId], references: [id])
+  recurrenceChildren Booking[]          @relation("RecurrenceChain")
+
+  scheduledDate       DateTime
+  scheduledTimeWindow String
+  serviceAddress      String
+  latitude            Float?
+  longitude           Float?
+
+  assessmentForm     AssessmentForm?
+  costEstimate       CostEstimate?
+  changeOrders       ChangeOrder[]
+  paymentSubmissions PaymentSubmission[]
+  auditFlags         JobAuditFlag[]
+  earnings           PlumberEarning[]
+  jobMaterialsUsed   JobMaterialUsed[]
+  transactions       Transaction[]
+  review             Review?
+  callTextLogs       CallTextLog[]
+  disputes           Dispute[]
+  installmentPlan    InstallmentPlan?
+
+  notifiedAt            DateTime?
+  enRouteAt             DateTime?
+  arrivedAt             DateTime?
+  startedAt             DateTime?
+  completedAt           DateTime?
+  arrivalPin            String?   @db.VarChar(4)
+  arrivalPinAttempts    Int       @default(0)
+  arrivalPinLockedUntil DateTime?
+  checkinAt             DateTime?
+  checkoutAt            DateTime?
+  beforePhotoUrl        String?
+  duringPhotoUrl        String?
+  finishedPhotoUrl      String?
+  cashSignatureUrl      String?
+  workPhotoUrls         String[]  @default([])
+  inspectionOnly        Boolean   @default(false)
+  receiptCheckTokenHash String?   @unique
+  receiptCheckExpiresAt DateTime?
+  receiptConcreteBroken Boolean?
+  receiptPaidExact      Boolean?
+  receiptCheckedAt      DateTime?
+
+  // Payment tracking (deposit collected upfront at booking; balance settled at job completion)
+  depositAmount Decimal?  @db.Decimal(10, 2)
+  depositPaid   Boolean   @default(false)
+  depositPaidAt DateTime?
+  balanceAmount Decimal?  @db.Decimal(10, 2)
+  balancePaid   Boolean   @default(false)
+  balancePaidAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("bookings")
+}
+
+model AssessmentForm {
+  id                      String   @id @default(uuid())
+  bookingId               String   @unique
+  booking                 Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  issueType               String
+  issueLocation           String
+  severity                String
+  propertyType            String
+  needsMasonry            Boolean  @default(false)
+  needsPipeReplacement    Boolean  @default(false)
+  needsFittingReplacement Boolean  @default(false)
+  description             String?
+  photoUrls               String[]
+  videoUrls               String[]
+  createdAt               DateTime @default(now())
+
+  @@map("assessment_forms")
+}
+
+model CostEstimate {
+  id                String   @id @default(uuid())
+  bookingId         String   @unique
+  booking           Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  laborEstimate     Decimal  @db.Decimal(10, 2)
+  materialsEstimate Decimal  @db.Decimal(10, 2)
+  estimateMin       Decimal  @db.Decimal(10, 2)
+  estimateMax       Decimal  @db.Decimal(10, 2)
+  customerApproved  Boolean  @default(false)
+  breakdown         Json?
+  createdAt         DateTime @default(now())
+
+  @@map("cost_estimates")
+}
+
+model ChangeOrder {
+  id                      String            @id @default(uuid())
+  bookingId               String
+  booking                 Booking           @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  serviceAddonId          String?
+  serviceAddon            ServiceAddon?     @relation(fields: [serviceAddonId], references: [id], onDelete: SetNull)
+  reason                  String
+  additionalCost          Decimal           @db.Decimal(10, 2)
+  quantity                Decimal?          @db.Decimal(10, 2)
+  unitPrice               Decimal?          @db.Decimal(10, 2)
+  photoUrl                String?
+  status                  ChangeOrderStatus @default(PENDING_APPROVAL)
+  approvalTokenHash       String?           @unique
+  approvalTokenExpiresAt  DateTime?
+  inspectionOnlyRequested Boolean           @default(false)
+  commissionAmount        Decimal?          @db.Decimal(10, 2)
+  createdAt               DateTime          @default(now())
+  resolvedAt              DateTime?
+  earnings                PlumberEarning[]
+
+  @@map("change_orders")
+}
+
+model ServiceAddon {
+  id             String        @id @default(uuid())
+  name           String        @unique
+  description    String
+  unit           String
+  unitPrice      Decimal       @db.Decimal(10, 2)
+  commissionRate Decimal       @default(0.65) @db.Decimal(5, 4)
+  isHeavy        Boolean       @default(true)
+  isActive       Boolean       @default(false)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  changeOrders   ChangeOrder[]
+
+  @@map("service_addons")
+}
+
+model PaymentSubmission {
+  id           String                  @id @default(uuid())
+  bookingId    String
+  booking      Booking                 @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  method       PaymentMethod
+  amount       Decimal                 @db.Decimal(10, 2)
+  referenceNo  String?
+  signatureUrl String?
+  status       PaymentSubmissionStatus @default(PENDING)
+  submittedAt  DateTime                @default(now())
+  verifiedAt   DateTime?
+  verifiedById String?
+
+  @@index([bookingId, status])
+  @@map("payment_submissions")
+}
+
+model JobAuditFlag {
+  id             String    @id @default(uuid())
+  bookingId      String
+  booking        Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  code           String
+  details        String
+  isResolved     Boolean   @default(false)
+  resolvedAt     DateTime?
+  resolvedById   String?
+  resolutionNote String?
+  createdAt      DateTime  @default(now())
+
+  @@unique([bookingId, code])
+  @@index([isResolved, createdAt])
+  @@map("job_audit_flags")
+}
+
+model PlumberEarning {
+  id               String         @id @default(uuid())
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id], onDelete: Cascade)
+  bookingId        String
+  booking          Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  changeOrderId    String?
+  changeOrder      ChangeOrder?   @relation(fields: [changeOrderId], references: [id], onDelete: SetNull)
+  sourceKey        String         @unique
+  grossAmount      Decimal        @db.Decimal(10, 2)
+  amount           Decimal        @db.Decimal(10, 2)
+  status           EarningStatus  @default(PENDING_VERIFICATION)
+  eligibleAt       DateTime?
+  payoutBatchId    String?
+  payoutBatch      PayoutBatch?   @relation(fields: [payoutBatchId], references: [id], onDelete: SetNull)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@index([plumberProfileId, status])
+  @@map("plumber_earnings")
+}
+
+model PayoutBatch {
+  id               String           @id @default(uuid())
+  plumberProfileId String
+  plumberProfile   PlumberProfile   @relation(fields: [plumberProfileId], references: [id])
+  amount           Decimal          @db.Decimal(10, 2)
+  method           PaymentMethod
+  referenceNo      String?
+  status           PayoutStatus     @default(PENDING)
+  approvedById     String?
+  approvedAt       DateTime?
+  paidAt           DateTime?
+  createdAt        DateTime         @default(now())
+  earnings         PlumberEarning[]
+
+  @@index([plumberProfileId, status])
+  @@map("payout_batches")
+}
+
+model InventoryItem {
+  id                String   @id @default(uuid())
+  name              String
+  category          String
+  unit              String
+  price             Decimal  @db.Decimal(10, 2)
+  stockQty          Int      @default(0)
+  lowStockThreshold Int      @default(5)
+  isActive          Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  jobMaterialsUsed JobMaterialUsed[]
+
+  @@map("inventory_items")
+}
+
+model JobMaterialUsed {
+  id               String         @id @default(uuid())
+  bookingId        String
+  booking          Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  inventoryItemId  String
+  inventoryItem    InventoryItem  @relation(fields: [inventoryItemId], references: [id])
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id])
+  quantity         Int
+  priceAtUse       Decimal        @db.Decimal(10, 2)
+  createdAt        DateTime       @default(now())
+
+  @@map("job_materials_used")
+}
+
+model Transaction {
+  id            String          @id @default(uuid())
+  bookingId     String?
+  booking       Booking?        @relation(fields: [bookingId], references: [id])
+  type          TransactionType
+  amount        Decimal         @db.Decimal(10, 2)
+  method        PaymentMethod?
+  paymentStatus PaymentStatus   @default(UNPAID)
+  description   String?
+
+  // Payment gateway tracking (populated once a real payment provider is used)
+  provider        String? // e.g. "paymongo"
+  providerRefType String? // "DEPOSIT" | "BALANCE" | "INSTALLMENT" | null (cash/manual entries)
+  providerRef     String?   @unique // PayMongo checkout session id
+  paymentIntentId String? // PayMongo payment intent id (set once paid)
+  receiptUrl      String?
+  paidAt          DateTime?
+  metadata        Json?
+
+  // --- Refunds ---
+  // A refund creates its own Transaction row of type REFUND, but we also annotate the
+  // ORIGINAL transaction so "how much of this payment came back" is a single-row lookup.
+  refundedAmount        Decimal?  @db.Decimal(10, 2)
+  refundedAt            DateTime?
+  refundReason          String?
+  refundedByUserId      String?
+  providerRefundId      String? // PayMongo refund id
+  // For a REFUND-type row, points back at the payment it reverses.
+  refundOfTransactionId String?
+
+  // Sequential, human-readable document number for receipts/invoices (e.g. SH-2026-000042).
+  // Assigned when the transaction is first marked PAID.
+  documentNo String? @unique
+
+  installmentId String?      @unique
+  installment   Installment? @relation(fields: [installmentId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@map("transactions")
+}
+
+// ---------------------------------------------------------------------------
+// Disputes / complaints — a structured escalation path beyond a 1-5 star review.
+// A customer opens one against a completed (or cancelled) booking; operators and
+// admins work it via threaded messages until it reaches a resolution.
+// ---------------------------------------------------------------------------
+model Dispute {
+  id           String  @id @default(uuid())
+  // Short human reference used in emails and on the phone, e.g. "DSP-3F2A91".
+  reference    String  @unique
+  bookingId    String
+  booking      Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  raisedById   String
+  raisedBy     User    @relation("DisputesRaised", fields: [raisedById], references: [id])
+  assignedToId String?
+  assignedTo   User?   @relation("DisputesAssigned", fields: [assignedToId], references: [id])
+
+  category    DisputeCategory
+  subject     String
+  description String
+  photoUrls   String[]
+
+  status          DisputeStatus         @default(OPEN)
+  // Set by staff when closing the dispute.
+  resolutionType  DisputeResolutionType @default(NONE)
+  resolutionNotes String?
+  refundAmount    Decimal?              @db.Decimal(10, 2)
+
+  // SLA tracking — how long until this must get a first response.
+  firstResponseAt DateTime?
+  dueBy           DateTime?
+  resolvedAt      DateTime?
+  resolvedById    String?
+
+  messages DisputeMessage[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([bookingId])
+  @@map("disputes")
+}
+
+model DisputeMessage {
+  id             String   @id @default(uuid())
+  disputeId      String
+  dispute        Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  authorId       String
+  author         User     @relation(fields: [authorId], references: [id])
+  body           String
+  attachmentUrls String[]
+  // Internal staff notes are never returned to the customer-facing endpoint.
+  isInternal     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  @@index([disputeId])
+  @@map("dispute_messages")
+}
+
+// ---------------------------------------------------------------------------
+// Installment / financing for large jobs (repiping, water heater replacement).
+// The customer pays a down payment, then N monthly installments. Each installment
+// gets its own PayMongo checkout when it falls due.
+// ---------------------------------------------------------------------------
+model InstallmentPlan {
+  id        String  @id @default(uuid())
+  bookingId String  @unique
+  booking   Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  totalAmount       Decimal @db.Decimal(10, 2)
+  downPaymentAmount Decimal @db.Decimal(10, 2)
+  // Flat service fee applied to the financed portion, expressed as a percentage.
+  // Stored per-plan so changing the business-wide rate never rewrites history.
+  interestRatePct   Decimal @default(0) @db.Decimal(5, 2)
+  financedAmount    Decimal @db.Decimal(10, 2)
+  termMonths        Int
+  monthlyAmount     Decimal @db.Decimal(10, 2)
+
+  status       InstallmentPlanStatus @default(PENDING_ACTIVATION)
+  approvedById String?
+  approvedAt   DateTime?
+  completedAt  DateTime?
+
+  installments Installment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("installment_plans")
+}
+
+model Installment {
+  id         String            @id @default(uuid())
+  planId     String
+  plan       InstallmentPlan   @relation(fields: [planId], references: [id], onDelete: Cascade)
+  sequence   Int // 1-based
+  dueDate    DateTime
+  amount     Decimal           @db.Decimal(10, 2)
+  status     InstallmentStatus @default(SCHEDULED)
+  paidAt     DateTime?
+  remindedAt DateTime?
+
+  transaction Transaction?
+
+  createdAt DateTime @default(now())
+
+  @@unique([planId, sequence])
+  @@index([status, dueDate])
+  @@map("installments")
+}
+
+model Review {
+  id               String         @id @default(uuid())
+  bookingId        String         @unique
+  booking          Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  customerId       String
+  customer         User           @relation("ReviewsByCustomer", fields: [customerId], references: [id])
+  plumberProfileId String
+  plumberProfile   PlumberProfile @relation(fields: [plumberProfileId], references: [id])
+  rating           Int
+  comment          String?
+  createdAt        DateTime       @default(now())
+
+  @@map("reviews")
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false)
+  createdAt DateTime         @default(now())
+
+  @@map("notifications")
+}
+
+model CallTextLog {
+  id         String   @id @default(uuid())
+  bookingId  String
+  booking    Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  operatorId String
+  operator   User     @relation(fields: [operatorId], references: [id])
+  channel    String // CALL or TEXT
+  notes      String
+  createdAt  DateTime @default(now())
+
+  @@map("call_text_logs")
+}
+
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  action    String
+  details   Json?
+  createdAt DateTime @default(now())
+
+  @@map("audit_logs")
+}
